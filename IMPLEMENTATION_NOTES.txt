@@ -1,0 +1,396 @@
+WhatsApp Booking System - Implementation Notes
+================================================
+
+This document describes implementation decisions, credential requirements, and what needs manual setup to test certain features.
+
+===========================================
+CREDENTIALS REQUIRED FOR FULL FUNCTIONALITY
+===========================================
+
+The following services require credentials to function. Without them, the system runs in MOCK mode (safe fallback):
+
+1. TWILIO WHATSAPP (for SMS functionality)
+   - TWILIO_ACCOUNT_SID: Your Twilio Account SID (starts with AC...)
+   - TWILIO_AUTH_TOKEN: Your Twilio Auth Token  
+   - TWILIO_PHONE_NUMBER: WhatsApp number format (whatsapp:+14155238886)
+   - TWILIO_TEMPLATE_ID (optional): For approved message templates in production
+   
+   Without Twilio credentials:
+   - System runs in MOCK mode
+   - Signups still save to database
+   - Console logs show what WOULD have been sent
+   - Full HTTP request body/headers logged for debugging
+   
+   To test Twilio integration:
+   - Sign up at https://www.twilio.com
+   - Use Sandbox number for development
+   - For production, get approved WhatsApp Business number
+   - Message templates require Twilio approval for production
+
+2. GOOGLE SHEETS (for lead tracking)
+   - GOOGLE_SHEET_ID: ID from your Google Sheet URL
+   - GOOGLE_SERVICE_ACCOUNT_KEY: Service account JSON (base64-encoded or raw JSON)
+   
+   Without Google Sheets:
+   - System runs in MOCK mode
+   - Leads still save to PostgreSQL database
+   - Console logs show what row WOULD have been added
+   
+   To test Google Sheets integration:
+   - Create Google Cloud project
+   - Enable Google Sheets API
+   - Create service account with JSON key
+   - Share Google Sheet with service account email
+   - Encode key: echo '{...json...}' | base64
+   
+3. RECAPTCHA (for spam protection)
+   - RECAPTCHA_SECRET_KEY: Server-side secret
+   - VITE_RECAPTCHA_SITE_KEY: Client-side public key
+   
+   Without reCAPTCHA:
+   - Signup form works without CAPTCHA widget
+   - Server-side validation skipped
+   - Relies only on rate limiting for protection
+   
+   To test reCAPTCHA:
+   - Register site at https://www.google.com/recaptcha/admin
+   - Use reCAPTCHA v2 or v3
+   - Add both keys to environment variables
+   - Rebuild frontend for VITE_ variables to take effect
+
+4. REDIS (for distributed rate limiting)
+   - REDIS_URL: Redis connection string
+   
+   Without Redis:
+   - Uses in-memory rate limiting
+   - Works fine for single instance
+   - Not scalable across multiple server instances
+   - Console warns about non-scalability
+   
+   To test Redis:
+   - Use Upstash (free tier)
+   - Or run local Redis: docker run -p 6379:6379 redis
+   - Set REDIS_URL environment variable
+
+========================================
+IMPLEMENTATION DETAILS & SECURITY NOTES
+========================================
+
+A. TWILIO INTEGRATION
+
+Decoupled Transaction Pattern:
+- Database transaction commits FIRST
+- Twilio send happens AFTER commit (outside transaction)
+- Lead never lost even if Twilio fails
+- Failure recorded in twilio_error column and sms_status = 'failed'
+
+Retry Logic:
+- 3 attempts with exponential backoff
+- Base delay: 5000ms (5 seconds)
+- Multiplier: 2x per attempt (5s, 10s, 20s)
+- Jitter: ±20% to prevent thundering herd
+
+Template Support:
+- If TWILIO_TEMPLATE_ID set: Uses approved template with variables
+- If not set: Sends plain text message
+- Template variables: {1: ownerName, 2: businessName, 3: preferredTime}
+- Production WhatsApp requires approved templates
+
+Error Handling:
+- Full Twilio error logged (message, code, status, moreInfo)
+- twilio_error column stores complete error for debugging
+- Mock mode logs exact HTTP request that would be sent
+
+B. ADMIN AUTHENTICATION
+
+Session Storage:
+- PostgreSQL-backed sessions (production-ready)
+- Table: "session" (auto-created on first run)
+- Session lifetime: 24 hours
+- HTTP-only cookies (prevents XSS)
+- Secure flag in production (HTTPS only)
+- SameSite=lax (CSRF protection)
+
+Password Security:
+- bcrypt with 10 rounds
+- Store hash in ADMIN_PASSWORD_HASH env var
+- Never store plain text passwords
+- Generate hash: node -e "const bcrypt = require('bcryptjs'); bcrypt.hash('yourPass', 10).then(console.log);"
+
+Brute-Force Protection:
+- Login rate limiter: 5 attempts per 15 minutes per IP
+- Blocked IPs logged to console with timestamp
+- Uses skipSuccessfulRequests: true (only counts failures)
+- Returns 429 with retry-after headers
+
+C. RATE LIMITING
+
+Three Separate Limiters:
+1. General API (100 req/min): Protects all routes
+2. Signup endpoint (5 req/min): Prevents form spam
+3. Login endpoint (5 req/15min): Brute-force protection
+
+Configuration:
+- trust proxy: true (for Replit/cloud environments)
+- validate: { trustProxy: false } (suppress warning, still works)
+- In-memory by default (single instance)
+- Redis-backed when REDIS_URL set (multi-instance)
+
+Bypass Concerns:
+- In production with multiple instances, use Redis
+- Without Redis, each instance has separate memory
+- Can lead to effective limit multiplication
+- Console warns in development mode
+
+D. CAPTCHA INTEGRATION
+
+Server-Side Verification:
+- Mandatory when RECAPTCHA_SECRET_KEY is set
+- Validates token against Google API before DB insert
+- Returns 400 if verification fails
+- Skipped entirely if RECAPTCHA_SECRET_KEY not set
+
+Client-Side:
+- grecaptcha.render() called on component mount
+- Token retrieved with grecaptcha.getResponse()
+- Reset on successful submission
+- Graceful degradation if script doesn't load
+
+Frontend Environment:
+- VITE_RECAPTCHA_SITE_KEY required for client
+- Must rebuild frontend when adding VITE_ vars
+- import.meta.env.VITE_RECAPTCHA_SITE_KEY
+- Script loaded from https://www.google.com/recaptcha/api.js
+
+E. CSV EXPORT
+
+Streaming Implementation:
+- res.setHeader() before writing any data
+- Response written incrementally (res.write())
+- Never loads all records into memory
+- Safe for datasets with millions of rows
+
+Format:
+- Standard CSV with quoted fields
+- Escape double quotes: " → ""
+- Headers: ID, Business Name, Owner Name, Phone, Business Type, Preferred Time, Lead Status, SMS Status, Created At
+- ISO 8601 timestamps for Created At
+
+Security:
+- Protected by requireAuth middleware
+- Only admins can export
+- No PII redaction (export for admin use)
+
+F. DATABASE SCHEMA
+
+signups table:
+- id: serial (auto-increment primary key)
+- businessName: varchar(255)
+- ownerName: varchar(255)
+- phone: varchar(20) - international format with +
+- businessType: varchar(100)
+- preferredTime: varchar(100)
+- leadStatus: enum (new, contacted, demo_scheduled, converted, not_interested)
+- smsStatus: enum (pending, sent, failed, delivered)
+- twilioError: text (null when successful)
+- createdAt: timestamp (auto)
+- updatedAt: timestamp (auto)
+
+session table (auto-created):
+- sid: varchar (primary key)
+- sess: text (JSON session data)
+- expire: timestamp
+
+Connection Pool:
+- Max: 20 connections
+- Idle timeout: 30 seconds
+- Connection timeout: 10 seconds
+- Shared pool for Drizzle and session store
+- Graceful shutdown on SIGTERM/SIGINT
+
+G. GOOGLE SHEETS INTEGRATION
+
+Base64 Encoding:
+- Supports both base64-encoded and raw JSON
+- Tries base64 decode first, falls back to JSON.parse
+- Error message guides user on encoding
+- Encode: echo '{...json...}' | base64
+
+Sheet Format:
+- Appends to "Sheet1" range A:G
+- Columns: Timestamp, Business Name, Owner Name, Phone, Business Type, Preferred Time, Lead Status
+- Auto-formatted with valueInputOption: "USER_ENTERED"
+
+Error Handling:
+- Non-blocking (runs in background)
+- Logs errors but doesn't fail signup
+- Mock mode logs exact row that would be added
+
+==============================
+TESTING WITHOUT CREDENTIALS
+==============================
+
+The system is designed to be fully testable without external service credentials:
+
+1. Run in development mode:
+   - export DATABASE_URL=<your-postgres-url>
+   - export ADMIN_EMAIL=admin@example.com
+   - export ADMIN_PASSWORD_HASH=<bcrypt-hash>
+   - export SESSION_SECRET=<random-32-chars>
+   - npm run dev
+
+2. What works without credentials:
+   - Landing page loads
+   - Signup form validation
+   - Database inserts
+   - Admin login/authentication
+   - Admin dashboard
+   - Lead status updates
+   - CSV export
+   - Rate limiting
+   - Session management
+   - Health check endpoint
+
+3. What shows mock behavior:
+   - Twilio: Logs HTTP request to console
+   - Google Sheets: Logs row data to console
+   - reCAPTCHA: Skips verification
+
+4. Testing workflow:
+   - Submit signup form
+   - Check console for mock Twilio request
+   - Verify signup saved to database
+   - Login to admin dashboard
+   - View signup in table
+   - Update lead status
+   - Export CSV
+   - Test rate limits (6 quick signups)
+
+==============================
+PRODUCTION DEPLOYMENT CHECKLIST
+==============================
+
+Required Environment Variables:
+✓ DATABASE_URL - PostgreSQL connection string
+✓ SESSION_SECRET - Random 32-character hex string
+✓ ADMIN_EMAIL - Admin email address
+✓ ADMIN_PASSWORD_HASH - Bcrypt hash of admin password
+✓ TWILIO_ACCOUNT_SID - Twilio Account SID
+✓ TWILIO_AUTH_TOKEN - Twilio Auth Token
+✓ TWILIO_PHONE_NUMBER - WhatsApp number (whatsapp:+...)
+
+Optional but Recommended:
+○ TWILIO_TEMPLATE_ID - Approved message template
+○ RECAPTCHA_SECRET_KEY - Server-side secret
+○ VITE_RECAPTCHA_SITE_KEY - Client-side key
+○ GOOGLE_SHEET_ID - Google Sheet ID
+○ GOOGLE_SERVICE_ACCOUNT_KEY - Service account JSON
+○ REDIS_URL - Redis connection for multi-instance
+
+Post-Deployment Steps:
+1. Run: npm run db:push (creates tables)
+2. Test: curl https://your-domain.com/api/health
+3. Verify: Submit test signup
+4. Check: Twilio console for message delivery
+5. Login: Admin dashboard
+6. Monitor: Server logs for errors
+
+Security Hardening:
+✓ Enable HTTPS (automatic on most platforms)
+✓ Strong admin password (12+ characters)
+✓ Enable reCAPTCHA for public sites
+✓ Set up Redis for horizontal scaling
+✓ Monitor rate limit violations
+✓ Regular database backups
+
+==============================
+MOCK MODE EXAMPLES
+==============================
+
+Example Console Output (Twilio Mock):
+```
+🔷 MOCK MODE: Twilio WhatsApp message (not actually sent)
+📨 Mock Request Details:
+   Endpoint: https://api.twilio.com/2010-04-01/Accounts/{AccountSid}/Messages.json
+   Method: POST
+   Headers: {
+     "Authorization": "Basic [TWILIO_ACCOUNT_SID:TWILIO_AUTH_TOKEN]",
+     "Content-Type": "application/x-www-form-urlencoded"
+   }
+   Body: {
+     To: "whatsapp:+14155551234",
+     From: "whatsapp:+14155238886",
+     Body: "Hi Maria! 👋\n\nThank you for your interest..."
+   }
+```
+
+Example Console Output (Google Sheets Mock):
+```
+🔷 MOCK MODE: Google Sheets lead tracking (not actually saved)
+📊 Mock Sheet Row: {
+  Timestamp: "2025-11-11T14:00:00.000Z",
+  BusinessName: "Sunset Salon & Spa",
+  OwnerName: "Maria Garcia",
+  Phone: "+14155551234",
+  BusinessType: "salon",
+  PreferredTime: "morning",
+  LeadStatus: "new"
+}
+```
+
+==============================
+COMMON TROUBLESHOOTING SCENARIOS
+==============================
+
+1. "Database connection failed"
+   → Verify DATABASE_URL format
+   → Check database is accessible
+   → Run npm run db:push to create tables
+
+2. "SESSION_SECRET required in production"
+   → Generate: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+   → Set in environment variables
+   → Restart server
+
+3. "Twilio messages not sending"
+   → Check TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
+   → Verify phone format: whatsapp:+1234567890
+   → Review Twilio console error logs
+   → For production: set up approved template
+
+4. "Admin login fails"
+   → Verify ADMIN_EMAIL matches exactly
+   → Check password hash generated correctly
+   → Clear browser cookies
+   → Check console for bcrypt errors
+
+5. "Rate limit too strict"
+   → Edit server/middleware/rateLimit.ts
+   → Increase max or windowMs values
+   → Restart server
+   → Note: Affects security posture
+
+6. "reCAPTCHA not showing"
+   → Verify VITE_RECAPTCHA_SITE_KEY is set
+   → Rebuild frontend: npm run build
+   → Check browser console for script errors
+   → Verify domain whitelisted in reCAPTCHA admin
+
+==============================
+CONTACT & SUPPORT
+==============================
+
+For issues or questions:
+1. Check SMOKE_TESTS.md for endpoint verification
+2. Review DEPLOYMENT.md for deployment guides
+3. Check TESTING.md for comprehensive test scenarios
+4. Review server logs for detailed error messages
+
+All implementation follows security best practices:
+- OWASP guidelines for authentication
+- Rate limiting per OWASP recommendations
+- bcrypt with appropriate work factor
+- Secure session management
+- Input validation with Zod schemas
+- SQL injection prevention via ORM
+- XSS prevention via React + CSP headers (if configured)
